@@ -156,8 +156,16 @@ def smooth_probs(probs: list[float], radius: int = 3) -> list[float]:
     for i, prob in enumerate(probs):
         start = max(0, i - radius)
         end = min(n, i + radius + 1)
-        local_avg = sum(probs[start:end]) / (end - start)
-        smoothed.append(clip_probability(0.70 * prob + 0.30 * local_avg))
+        local = probs[start:end]
+        local_avg = sum(local) / len(local)
+        local_var = sum((value - local_avg) ** 2 for value in local) / len(local)
+        smooth_weight = 0.15 if local_var > 0.025 else 0.30
+        smoothed_prob = (1.0 - smooth_weight) * prob + smooth_weight * local_avg
+        if prob >= 0.62 and smoothed_prob < 0.50:
+            smoothed_prob = 0.50 + 0.25 * (prob - 0.50)
+        elif prob <= 0.30 and smoothed_prob > 0.50:
+            smoothed_prob = 0.50 - 0.25 * (0.50 - prob)
+        smoothed.append(clip_probability(smoothed_prob))
     return smoothed
 
 
@@ -167,17 +175,31 @@ def refine_boundaries(probs: list[float], windows: list[dict], window_scores: li
 
     refined = list(probs)
     n = len(refined)
-    for left, right, left_score, right_score in zip(windows, windows[1:], window_scores, window_scores[1:]):
-        if abs(right_score - left_score) <= 0.35:
+    boundaries_applied = 0
+    for idx in range(1, len(windows)):
+        left = windows[idx - 1]
+        right = windows[idx]
+        left_score = window_scores[idx - 1]
+        right_score = window_scores[idx]
+        prev_score = window_scores[idx - 2] if idx >= 2 else left_score
+        next_score = window_scores[idx + 1] if idx + 1 < len(window_scores) else right_score
+        rolling_left = (prev_score + left_score) / 2.0
+        rolling_right = (right_score + next_score) / 2.0
+        jump = rolling_right - rolling_left
+        coverage_separation = max(0, right["start"] - left["start"])
+        if abs(jump) <= 0.30 or coverage_separation < 8:
             continue
+        if boundaries_applied >= 3:
+            break
         boundary = max(0, min(n - 1, (left["end"] + right["start"]) // 2))
         radius = max(5, min(15, (right["end"] - left["start"]) // 12))
         start = max(0, boundary - radius)
         end = min(n, boundary + radius + 1)
         for idx in range(start, end):
             mix = (idx - start) / max(1, end - start - 1)
-            ramp_score = (1.0 - mix) * left_score + mix * right_score
-            refined[idx] = clip_probability(0.65 * refined[idx] + 0.35 * ramp_score)
+            ramp_score = (1.0 - mix) * rolling_left + mix * rolling_right
+            refined[idx] = clip_probability(0.72 * refined[idx] + 0.28 * ramp_score)
+        boundaries_applied += 1
     return refined
 
 
@@ -286,6 +308,49 @@ def compute_stylometric_signal(text: str, words: list[str]) -> float:
     return clip_probability(signal)
 
 
+def adjust_style_signals_for_human_like_context(
+    text: str,
+    words: list[str],
+    burstiness: float,
+    stylometric: float,
+    doc_score: float,
+    window_scores: list[float] | None = None,
+) -> tuple[float, float]:
+    if len(words) < 20:
+        return 0.35, 0.35
+
+    window_scores = window_scores or []
+    strong_window_count = sum(1 for score in window_scores if score >= 0.65)
+    model_supports_ai = doc_score >= 0.65 or strong_window_count >= 2
+
+    proper_or_numeric = sum(1 for word in words if re.search(r"\d", word) or re.match(r"[A-Z][a-z]{2,}", word))
+    citations = len(re.findall(r"\([A-Z][A-Za-z]+,\s*\d{4}\)|\[\d+\]|\bet al\.", text))
+    urls = text.count("://") + text.count("www.")
+    technical_terms = sum(
+        1 for word in (_clean_word(word) for word in words)
+        if word in {
+            "algorithm", "dataset", "function", "variable", "model", "method",
+            "analysis", "implementation", "system", "network", "protocol",
+            "evaluation", "parameter", "distribution", "architecture"
+        }
+    )
+    human_context = (
+        proper_or_numeric / max(1, len(words)) >= 0.14
+        or citations > 0
+        or urls > 0
+        or technical_terms / max(1, len(words)) >= 0.05
+    )
+
+    if human_context and not model_supports_ai and doc_score < 0.60:
+        burstiness = 0.35 + 0.45 * (burstiness - 0.35)
+        stylometric = 0.35 + 0.35 * (stylometric - 0.35)
+    elif not model_supports_ai:
+        burstiness = 0.35 + 0.70 * (burstiness - 0.35)
+        stylometric = 0.35 + 0.60 * (stylometric - 0.35)
+
+    return clip_probability(burstiness), clip_probability(stylometric)
+
+
 def detect_ood_safe_mode(text: str, words: list[str]) -> bool:
     if len(words) <= 5:
         return True
@@ -335,11 +400,32 @@ def calibration_context(text: str, words: list[str], doc_score: float, window_sc
     }
 
 
+def adjust_context_for_request_distribution(context: dict, request_stats: dict | None) -> dict:
+    if not request_stats:
+        return context
+    adjusted = dict(context)
+    strong_request = (
+        request_stats.get("high_doc_ratio", 0.0) >= 0.35
+        or request_stats.get("mean_doc_score", 0.0) >= 0.62
+    )
+    if strong_request and adjusted.get("strong_ai_evidence"):
+        adjusted["human_safe_shift"] = adjusted.get("human_safe_shift", 0.0) * 0.40
+        adjusted["request_ai_heavy"] = True
+    elif request_stats.get("low_doc_ratio", 0.0) >= 0.70 and not adjusted.get("strong_ai_evidence"):
+        adjusted["human_safe_shift"] = min(0.10, adjusted.get("human_safe_shift", 0.0) + 0.02)
+        adjusted["request_human_heavy"] = True
+    return adjusted
+
+
 def calibrate_probability(p: float, context: dict | None = None) -> float:
     p = clip_probability(p)
-    if context and context.get("ood_safe") and not context.get("strong_ai_evidence"):
+    strong_ai_evidence = bool(context and context.get("strong_ai_evidence"))
+    ood_safe = bool(context and context.get("ood_safe"))
+    if ood_safe and not strong_ai_evidence:
         if 0.35 <= p <= 0.70:
             p -= 0.06
+    elif strong_ai_evidence and 0.45 <= p <= 0.65:
+        p += 0.035
 
     if p < 0.30:
         calibrated = max(0.01, p * 0.55)
@@ -350,8 +436,13 @@ def calibrate_probability(p: float, context: dict | None = None) -> float:
     else:
         calibrated = min(0.97, 0.70 + (p - 0.70) * 0.90)
 
-    if context and context.get("human_safe_shift") and not context.get("strong_ai_evidence"):
-        calibrated -= context["human_safe_shift"]
+    if context and context.get("human_safe_shift"):
+        shift = context["human_safe_shift"] * (0.30 if strong_ai_evidence else 1.0)
+        if ood_safe and strong_ai_evidence:
+            shift *= 0.60
+        calibrated -= shift
+    if strong_ai_evidence and not ood_safe and 0.48 <= calibrated <= 0.56:
+        calibrated = max(calibrated, 0.52)
     return clip_probability(calibrated)
 
 
@@ -496,24 +587,67 @@ class Miner(BaseMinerNeuron):
                 predictions[idx] = score
         return predictions
 
+    def _request_caps(self, texts: list[str], request_start: float) -> dict:
+        uncached_count = len(texts)
+        total_words = sum(len(text.split()) for text in texts)
+        max_windows = self.max_windows_per_text
+        max_spans = self.max_spans_per_text
+
+        if uncached_count > 150:
+            max_windows = min(max_windows, 2)
+            max_spans = 0
+        elif uncached_count > 100:
+            max_windows = min(max_windows, 5)
+            max_spans = min(max_spans, 3)
+
+        if total_words > 30000:
+            max_spans = 0
+            max_windows = min(max_windows, 4)
+        elif total_words > 18000:
+            max_spans = min(max_spans, 2)
+
+        elapsed = time.monotonic() - request_start
+        if elapsed > self.soft_forward_budget_seconds * 0.55:
+            max_spans = 0
+        if elapsed > self.soft_forward_budget_seconds * 0.75:
+            max_windows = min(max_windows, 2)
+            max_spans = 0
+
+        return {
+            "max_windows_per_text": max(1, max_windows),
+            "max_spans_per_text": max(0, max_spans),
+            "total_words": total_words,
+            "spans_skipped": max_spans == 0,
+        }
+
+    def _round_robin_texts(self, plans: list[dict], key: str) -> list[str]:
+        ordered = []
+        max_len = max((len(plan[key]) for plan in plans), default=0)
+        for idx in range(max_len):
+            for plan in plans:
+                items = plan[key]
+                if idx < len(items):
+                    ordered.append(items[idx]["text"])
+        return ordered
+
     def _collect_inference_plan(self, texts: list[str], request_start: float):
         plans = []
         document_texts = []
-        window_texts = []
-        span_texts = []
+        caps = self._request_caps(texts, request_start)
 
         for text in texts:
             words = text.split()
-            windows = build_word_windows(words)[:self.max_windows_per_text]
+            windows = build_word_windows(words)[:caps["max_windows_per_text"]]
             spans = []
-            if time.monotonic() - request_start < self.soft_forward_budget_seconds * 0.55:
-                spans = build_word_spans(words)[:self.max_spans_per_text]
+            if caps["max_spans_per_text"] > 0 and time.monotonic() - request_start < self.soft_forward_budget_seconds * 0.55:
+                spans = build_word_spans(words)[:caps["max_spans_per_text"]]
 
             plans.append({"text": text, "words": words, "windows": windows, "spans": spans})
             if words:
                 document_texts.append(text)
-                window_texts.extend(window["text"] for window in windows)
-                span_texts.extend(span["text"] for span in spans)
+
+        window_texts = self._round_robin_texts(plans, "windows")
+        span_texts = self._round_robin_texts(plans, "spans")
 
         # Document-first priority: every text gets a full-document score before
         # any request budget is spent on segmentation refinements.
@@ -535,24 +669,47 @@ class Miner(BaseMinerNeuron):
             if len(unique_texts) >= self.max_inference_texts_per_request and len(unique_texts) >= len(document_texts):
                 break
 
-        return plans, unique_texts
+        diagnostics = {
+            "doc_inputs": len(document_texts),
+            "window_inputs": len(window_texts),
+            "span_inputs": len(span_texts),
+            "unique_model_inputs": len(unique_texts),
+            "spans_skipped": caps["spans_skipped"] or not span_texts,
+            "request_max_windows_per_text": caps["max_windows_per_text"],
+            "request_max_spans_per_text": caps["max_spans_per_text"],
+            "total_words": caps["total_words"],
+        }
+        return plans, unique_texts, diagnostics
 
     def _build_segmented_predictions(self, texts: list[str], request_start: float) -> list[list[float]]:
-        plans, unique_texts = self._collect_inference_plan(texts, request_start)
+        plans, unique_texts, diagnostics = self._collect_inference_plan(texts, request_start)
         doc_count = sum(1 for plan in plans if plan["words"])
         window_count = sum(len(plan["windows"]) for plan in plans)
         span_count = sum(len(plan["spans"]) for plan in plans)
         bt.logging.debug(
             "inference_plan "
             f"new_texts={len(texts)} docs={doc_count} windows={window_count} "
-            f"spans={span_count} unique_model_inputs={len(unique_texts)}"
+            f"spans={span_count} unique_model_inputs={len(unique_texts)} "
+            f"request_window_cap={diagnostics['request_max_windows_per_text']} "
+            f"request_span_cap={diagnostics['request_max_spans_per_text']}"
         )
         scores = {}
         if time.monotonic() - request_start < self.soft_forward_budget_seconds:
             raw_scores = self.safe_predict_batch(unique_texts)
             scores = dict(zip(unique_texts, raw_scores))
 
+        doc_scores = [clip_probability(scores.get(plan["text"], 0.35)) for plan in plans if plan["words"]]
+        request_stats = {
+            "mean_doc_score": sum(doc_scores) / len(doc_scores) if doc_scores else 0.0,
+            "high_doc_ratio": sum(1 for score in doc_scores if score >= 0.65) / len(doc_scores) if doc_scores else 0.0,
+            "low_doc_ratio": sum(1 for score in doc_scores if score <= 0.35) / len(doc_scores) if doc_scores else 0.0,
+        }
+        diagnostics.update(request_stats)
+        diagnostics["boundary_refinement_ran"] = False
+        diagnostics["feature_compute_skipped"] = time.monotonic() - request_start > self.soft_forward_budget_seconds * 0.75
+
         predictions = []
+        pre_calibration_flat = []
         for plan in plans:
             text = plan["text"]
             words = plan["words"]
@@ -567,10 +724,15 @@ class Miner(BaseMinerNeuron):
             span_word_scores = average_span_scores(n_words, plan["spans"], scores, doc_score) if spans_available else window_word_scores
             burstiness = compute_burstiness_signal(words, plan["spans"] or build_sentence_spans(words))
             stylometric = compute_stylometric_signal(text, words)
+            window_scores = [clip_probability(scores.get(window["text"], doc_score)) for window in plan["windows"]]
+            burstiness, stylometric = adjust_style_signals_for_human_like_context(
+                text, words, burstiness, stylometric, doc_score, window_scores
+            )
             paraphrase_noisy = detect_paraphrase_noisy_mode(text, words, burstiness, stylometric)
 
             short_text = n_words <= 40
             combined = []
+            max_style_nudge = 0.08 if (doc_score >= 0.65 or sum(1 for score in window_scores if score >= 0.65) >= 2) else 0.04
             for i in range(n_words):
                 if not plan["windows"]:
                     score = doc_score
@@ -581,22 +743,33 @@ class Miner(BaseMinerNeuron):
                 else:
                     score = 0.55 * window_word_scores[i] + 0.30 * span_word_scores[i] + 0.15 * doc_score
                 if paraphrase_noisy:
-                    score = 0.85 * score + 0.10 * burstiness + 0.05 * stylometric
+                    style_delta = max(-0.03, min(max_style_nudge, 0.10 * (burstiness - 0.35) + 0.05 * (stylometric - 0.35)))
                 else:
-                    score = 0.90 * score + 0.06 * burstiness + 0.04 * stylometric
+                    style_delta = max(-0.03, min(max_style_nudge, 0.06 * (burstiness - 0.35) + 0.04 * (stylometric - 0.35)))
+                score += style_delta
                 combined.append(clip_probability(score))
 
             if time.monotonic() - request_start < self.soft_forward_budget_seconds * 0.85:
                 combined = smooth_probs(combined, radius=3)
 
-            window_scores = [clip_probability(scores.get(window["text"], doc_score)) for window in plan["windows"]]
-            if time.monotonic() - request_start < self.soft_forward_budget_seconds * 0.80:
+            if time.monotonic() - request_start < self.soft_forward_budget_seconds * 0.75:
                 combined = refine_boundaries(combined, plan["windows"], window_scores)
+                diagnostics["boundary_refinement_ran"] = True
 
+            pre_calibration_flat.extend(combined)
             context = calibration_context(text, words, doc_score, window_scores, burstiness, stylometric)
+            context = adjust_context_for_request_distribution(context, request_stats)
             calibrated = [calibrate_probability(prob, context) for prob in combined]
             predictions.append(normalize_prediction_length(text, calibrated))
 
+        diagnostics["mean_pre_calibration_probability"] = (
+            sum(pre_calibration_flat) / len(pre_calibration_flat) if pre_calibration_flat else 0.0
+        )
+        diagnostics["pre_calibration_above_0_5"] = (
+            sum(1 for prob in pre_calibration_flat if prob >= 0.5) / len(pre_calibration_flat)
+            if pre_calibration_flat else 0.0
+        )
+        self.last_inference_diagnostics = diagnostics
         return predictions
 
     def compute_gltr_style_features(self, text: str, words: list[str], request_start: float) -> dict | None:
@@ -613,14 +786,31 @@ class Miner(BaseMinerNeuron):
         try:
             flat = [prob for probs in predictions for prob in probs]
             total_words = sum(len(text.split()) for text in texts)
+            diag = getattr(self, "last_inference_diagnostics", {}) or {}
             if flat:
                 above = sum(1 for prob in flat if prob >= 0.5) / len(flat)
+                request_cache_hits = diag.get("request_cache_hits", 0)
+                request_cache_misses = diag.get("request_cache_misses", 0)
+                request_cache_total = request_cache_hits + request_cache_misses
+                request_cache_hit_rate = request_cache_hits / request_cache_total if request_cache_total else 0.0
                 bt.logging.info(
                     "request_prediction_summary "
                     f"texts={len(texts)} total_words={total_words} min={min(flat):.3f} "
                     f"max={max(flat):.3f} mean={sum(flat) / len(flat):.3f} "
                     f"above_0_5={above:.3f} cache_hits={self.cache_hits} "
-                    f"cache_misses={self.cache_misses} model_fallbacks={self.model_fallbacks}"
+                    f"cache_misses={self.cache_misses} request_cache_hit_rate={request_cache_hit_rate:.3f} "
+                    f"mean_doc_score={diag.get('mean_doc_score', 0.0):.3f} "
+                    f"doc_above_0_65={diag.get('high_doc_ratio', 0.0):.3f} "
+                    f"doc_below_0_35={diag.get('low_doc_ratio', 0.0):.3f} "
+                    f"pre_cal_mean={diag.get('mean_pre_calibration_probability', 0.0):.3f} "
+                    f"pre_cal_above_0_5={diag.get('pre_calibration_above_0_5', 0.0):.3f} "
+                    f"model_inputs={diag.get('unique_model_inputs', 0)} "
+                    f"doc_inputs={diag.get('doc_inputs', 0)} "
+                    f"window_inputs={diag.get('window_inputs', 0)} "
+                    f"span_inputs={diag.get('span_inputs', 0)} "
+                    f"spans_skipped={int(bool(diag.get('spans_skipped', False)))} "
+                    f"boundary_refinement={int(bool(diag.get('boundary_refinement_ran', False)))} "
+                    f"model_fallbacks={self.model_fallbacks}"
                 )
             else:
                 bt.logging.info(
@@ -642,6 +832,26 @@ class Miner(BaseMinerNeuron):
                 )
         except Exception as e:
             bt.logging.debug(f"prediction diagnostics skipped: {e}")
+
+    def _self_test_prediction_shapes(self) -> bool:
+        texts = [
+            "",
+            "This is a simple human sentence.",
+            "In conclusion, this comprehensive analysis demonstrates the importance of robust implementation.",
+            "def add(x, y): return x + y",
+            "repeat me repeat me",
+            "repeat me repeat me",
+        ]
+        start = time.monotonic()
+        predictions = self._build_segmented_predictions(texts, start)
+        if len(predictions) != len(texts):
+            return False
+        for text, probs in zip(texts, predictions):
+            if len(probs) != len(text.split()):
+                return False
+            if any(not math.isfinite(float(prob)) or prob < 0.0 or prob > 1.0 for prob in probs):
+                return False
+        return predictions[-1] == predictions[-2]
 
     async def forward(
         self, synapse: detection.protocol.TextSynapse
@@ -676,6 +886,19 @@ class Miner(BaseMinerNeuron):
         input_data = synapse.texts
         total_words = sum(len(text.split()) for text in input_data)
         bt.logging.info(f"Amount of texts recieved: {len(input_data)} total_words={total_words}")
+        self.last_inference_diagnostics = {
+            "doc_inputs": 0,
+            "window_inputs": 0,
+            "span_inputs": 0,
+            "unique_model_inputs": 0,
+            "spans_skipped": True,
+            "boundary_refinement_ran": False,
+            "mean_doc_score": 0.0,
+            "high_doc_ratio": 0.0,
+            "low_doc_ratio": 0.0,
+            "mean_pre_calibration_probability": 0.0,
+            "pre_calibration_above_0_5": 0.0,
+        }
 
         preds = [None] * len(input_data)
         missing_indices = []
@@ -701,6 +924,8 @@ class Miner(BaseMinerNeuron):
                 preds[idx] = final_probs
                 self._cache_set(text, final_probs)
 
+        self.last_inference_diagnostics["request_cache_hits"] = len(input_data) - len(missing_texts)
+        self.last_inference_diagnostics["request_cache_misses"] = len(missing_texts)
         preds = [normalize_prediction_length(text, pred or []) for text, pred in zip(input_data, preds)]
         self._diagnose_predictions(input_data, preds)
         bt.logging.info(f"Made predictions in {int(time.time() - start_time)}s")
