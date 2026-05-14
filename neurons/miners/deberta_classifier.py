@@ -1,5 +1,6 @@
 import numpy as np
 import torch
+from pathlib import Path
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, DataCollatorWithPadding
 from torch.utils.data import Dataset
 from tqdm import tqdm
@@ -47,24 +48,74 @@ def GeneratePredictions(model, tokenizer, test_dataset, device):
 
     return all_predictions
 
-
 class DebertaClassifier:
-    def __init__(self, foundation_model_path, model_path, device):
-        self.tokenizer = AutoTokenizer.from_pretrained(foundation_model_path)
-        self.max_length = 1024
-        self.device = device
+    def __init__(self, foundation_model_path=None, model_path=None, device="cuda"):
+        if str(device).startswith("cuda") and not torch.cuda.is_available():
+            device = "cpu"
+        self.device = torch.device(device)
+        load_path = self._resolve_model_path(model_path or foundation_model_path)
 
-        model = AutoModelForSequenceClassification.from_pretrained(
-            foundation_model_path,
-            state_dict=torch.load(model_path),
-            attention_probs_dropout_prob=0,
-            hidden_dropout_prob=0).to(device)
+        self.tokenizer = AutoTokenizer.from_pretrained(load_path)
+        model_kwargs = {}
+        if self.device.type == "cpu":
+            model_kwargs["dtype"] = torch.float32
+        self.model = AutoModelForSequenceClassification.from_pretrained(load_path, **model_kwargs)
+        self._sanitize_nonfinite_weights()
+        self.model.to(self.device)
+        self.model.eval()
 
-        self.model = model.eval()
+    @staticmethod
+    def _resolve_model_path(model_path):
+        if model_path is None:
+            model_path = "models/paradetect-deberta-v3-merged"
+
+        path = Path(model_path).expanduser()
+        if path.exists():
+            return str(path)
+
+        candidates = [
+            Path.cwd() / path,
+            Path.cwd() / ".." / path,
+            Path(__file__).resolve().parents[3] / path,
+            Path(__file__).resolve().parents[3] / ".." / path,
+        ]
+        for candidate in candidates:
+            candidate = candidate.resolve()
+            if candidate.exists():
+                return str(candidate)
+
+        return str(path)
+
+    def _sanitize_nonfinite_weights(self):
+        with torch.no_grad():
+            for parameter in self.model.parameters():
+                if not torch.isfinite(parameter).all():
+                    parameter.copy_(torch.nan_to_num(parameter, nan=0.0, posinf=0.0, neginf=0.0))
 
     def predict_batch(self, texts):
-        test_dataset = SimpleTestDataset(texts, self.tokenizer, self.max_length)
-        return GeneratePredictions(self.model, self.tokenizer, test_dataset, self.device)
+        if not texts:
+            return []
 
-    def __call__(self, text):
-        return self.predict_batch([text])[0]
+        outputs = []
+        batch_size = 16
+
+        for start in range(0, len(texts), batch_size):
+            batch = texts[start:start + batch_size]
+
+            inputs = self.tokenizer(
+                batch,
+                return_tensors="pt",
+                truncation=True,
+                padding=True,
+                max_length=512,
+            ).to(self.device)
+
+            with torch.inference_mode():
+                logits = self.model(**inputs).logits
+                probs = torch.softmax(logits, dim=-1)
+
+            # label 1 = AI
+            ai_probs = probs[:, 1].detach().float().cpu().tolist()
+            outputs.extend(ai_probs)
+
+        return outputs

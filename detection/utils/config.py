@@ -201,14 +201,14 @@ def add_args(cls, parser):
             "--neuron.deberta_foundation_model_path",
             type=str,
             help="Path to foundation model, which is using in deberta classifier",
-            default="models/deberta-v3-large-hf-weights",
+            default="../models/paradetect-deberta-v3-merged",
         )
 
         parser.add_argument(
             "--neuron.deberta_model_path",
             type=str,
             help="Path to finetuned model, which is using in deberta classifier",
-            default="models/deberta-large-ls03-ctx1024.pth",
+            default="../models/paradetect-deberta-v3-merged",
         )
 
         parser.add_argument(
