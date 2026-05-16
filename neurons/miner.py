@@ -18,8 +18,10 @@
 import hashlib
 import math
 from collections import OrderedDict
+from pathlib import Path
 import re
 import time
+from types import SimpleNamespace
 import typing
 import bittensor as bt
 
@@ -490,8 +492,12 @@ class Miner(BaseMinerNeuron):
     This class provides reasonable default behavior for a miner such as blacklisting unrecognized hotkeys, prioritizing requests based on stake, and forwarding requests to the forward function. If you need to define custom
     """
 
-    def __init__(self, config=None):
-        super(Miner, self).__init__(config=config)
+    def __init__(self, config=None, offline: bool = False):
+        if offline:
+            self.config = self._offline_config(config)
+            self.device = self.config.neuron.device
+        else:
+            super(Miner, self).__init__(config=config)
 
         if self.config.neuron.model_type == 'ppl':
             self.model = PPLModel(device=self.device)
@@ -512,7 +518,29 @@ class Miner(BaseMinerNeuron):
         self.soft_forward_budget_seconds = 18.0
         self._ensure_model_eval()
         self._warmup_model()
-        self.load_state()
+        if not offline:
+            self.load_state()
+
+    @staticmethod
+    def _offline_config(config=None):
+        repo_root = Path(__file__).resolve().parent.parent
+        models_root = repo_root.parent / "models"
+        defaults = {
+            "device": "cuda:0",
+            "model_type": "deberta",
+            "deberta_foundation_model_path": str(models_root / "paradetect-deberta-v3-merged"),
+            "deberta_model_path": str(models_root / "paradetect-deberta-v3-merged"),
+            "ppl_model_path": str(repo_root / "models" / "ppl_model.pk"),
+        }
+
+        if config is not None and hasattr(config, "neuron"):
+            for key in defaults:
+                if hasattr(config.neuron, key):
+                    defaults[key] = getattr(config.neuron, key)
+        elif isinstance(config, dict):
+            defaults.update(config)
+
+        return SimpleNamespace(neuron=SimpleNamespace(**defaults))
 
     def _ensure_model_eval(self):
         model = getattr(self.model, "model", None)
